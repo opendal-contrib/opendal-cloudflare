@@ -14,6 +14,9 @@
 
 [package]
 description = "Community-supported Cloudflare KV service implementation for Apache OpenDAL"
+documentation = "https://docs.rs/opendal-service-cloudflare-kv"
+keywords = ["cloudflare", "kv", "opendal", "storage", "workers"]
+categories = ["asynchronous", "database"]
 name = "opendal-service-cloudflare-kv"
 readme = "README.md"
 
