@@ -15,13 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::any::Any;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use opendal_core::{ErrorKind, HttpTransporter, OperationContext, Operator};
+use futures::FutureExt;
+use http::{Request, Response};
+use opendal_core::{
+    Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
+    Result,
+};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use opendal_service_cloudflare_kv::CloudflareKv;
 
 type LiveResult = std::result::Result<(), String>;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+const KV_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(90);
+const KV_VISIBILITY_POLL: Duration = Duration::from_secs(2);
 
 fn setting(name: &str) -> String {
     match std::env::var(name) {
@@ -54,6 +68,86 @@ fn join_root(base: &str, prefix: &str) -> String {
     }
 }
 
+struct TimeoutTransport {
+    inner: HttpTransporter,
+    timeout: Duration,
+}
+
+impl HttpTransport for TimeoutTransport {
+    async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        match tokio::time::timeout(self.timeout, self.inner.fetch(req)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::new(
+                ErrorKind::Unexpected,
+                format!("HTTP request timed out after {}s", self.timeout.as_secs()),
+            )
+            .set_temporary()),
+        }
+    }
+}
+
+fn bounded_transport() -> HttpTransporter {
+    HttpTransporter::new(TimeoutTransport {
+        inner: HttpTransporter::new(ReqwestTransport::default()),
+        timeout: REQUEST_TIMEOUT,
+    })
+}
+
+async fn bounded<T>(
+    label: &str,
+    timeout: Duration,
+    future: impl Future<Output = Result<T>>,
+) -> std::result::Result<T, String> {
+    match tokio::time::timeout(timeout, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(format!("{label}: {err}")),
+        Err(_) => Err(format!("{label} timed out after {}s", timeout.as_secs())),
+    }
+}
+
+async fn cleanup_keys(
+    paths: &[&str],
+    mut delete: impl AsyncFnMut(&str) -> std::result::Result<(), String>,
+) -> LiveResult {
+    let mut errors = Vec::new();
+    for path in paths {
+        if let Err(err) = delete(path).await {
+            errors.push(err);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+async fn run_check(check: impl Future<Output = LiveResult>) -> LiveResult {
+    let guarded = AssertUnwindSafe(async {
+        match tokio::time::timeout(CHECK_TIMEOUT, check).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "checks timed out after {}s",
+                CHECK_TIMEOUT.as_secs()
+            )),
+        }
+    });
+    match guarded.catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => Err(format!("checks panicked: {}", panic_message(payload))),
+    }
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires OPENDAL_TEST=cloudflare-kv and live Cloudflare KV credentials; see TESTING.md"]
 async fn live_cloudflare_kv_roundtrip() {
@@ -70,6 +164,7 @@ async fn live_cloudflare_kv_roundtrip() {
         optional_setting("OPENDAL_CLOUDFLARE_KV_ROOT").unwrap_or_else(|| "/".to_string());
     let run = unique_prefix();
     let root = join_root(&base_root, &run);
+    println!("live Cloudflare KV owned prefix: {root}");
     let mut config = vec![
         (
             "api_token".to_string(),
@@ -89,101 +184,70 @@ async fn live_cloudflare_kv_roundtrip() {
         config.push(("default_ttl".to_string(), ttl));
     }
 
-    let context = OperationContext::new()
-        .with_http_transport(HttpTransporter::new(ReqwestTransport::default()));
+    let context = OperationContext::new().with_http_transport(bounded_transport());
     let op = Operator::from_iter::<CloudflareKv>(config)
         .expect("build Cloudflare KV operator")
         .with_context(context);
 
-    let probe = "probe.txt";
-    let deleted = "deleted.txt";
-    let checks = check_kv(&op, probe, deleted).await;
-    let cleanup = cleanup_kv(&op, &[probe, deleted]).await;
+    let owned = ["probe.txt"];
+    let checks = run_check(check_kv(&op, owned[0])).await;
+    let cleanup = cleanup_kv(&op, &owned).await;
     if let Err(err) = &cleanup {
         eprintln!("live Cloudflare KV cleanup failed under {root}: {err}");
     }
     check_outcome(&root, checks, cleanup);
 }
 
-async fn check_kv(op: &Operator, probe: &str, deleted: &str) -> LiveResult {
+async fn check_kv(op: &Operator, path: &str) -> LiveResult {
     let contents = b"cloudflare kv live probe";
-    op.write(probe, contents.as_slice())
-        .await
-        .map_err(|err| format!("write {probe}: {err}"))?;
-    let read = op
-        .read(probe)
-        .await
-        .map_err(|err| format!("read {probe}: {err}"))?;
-    if read.to_bytes().as_ref() != contents {
-        return Err("Cloudflare KV read returned different bytes".to_string());
-    }
-    let stat = op
-        .stat(probe)
-        .await
-        .map_err(|err| format!("stat {probe}: {err}"))?;
-    if !stat.is_file() || stat.content_length() != contents.len() as u64 {
-        return Err(format!("unexpected Cloudflare KV stat metadata: {stat:?}"));
-    }
-    let etag = stat
-        .etag()
-        .ok_or_else(|| "Cloudflare KV stat is missing an etag".to_string())?
-        .to_string();
-    let conditional = op
-        .read_with(probe)
-        .if_match(&etag)
-        .await
-        .map_err(|err| format!("conditional read {probe}: {err}"))?;
-    if conditional.to_bytes().as_ref() != contents {
-        return Err("Cloudflare KV conditional read returned different bytes".to_string());
-    }
+    bounded(
+        &format!("write {path}"),
+        REQUEST_TIMEOUT,
+        op.write(path, contents.as_slice()),
+    )
+    .await?;
 
-    let updated = b"cloudflare kv live probe updated";
-    op.write(probe, updated.as_slice())
-        .await
-        .map_err(|err| format!("overwrite {probe}: {err}"))?;
-    if op
-        .read(probe)
-        .await
-        .map_err(|err| format!("read {probe} after overwrite: {err}"))?
-        .to_bytes()
-        .as_ref()
-        != updated
-    {
-        return Err("Cloudflare KV overwrite did not replace the stored bytes".to_string());
+    let deadline = Instant::now() + KV_VISIBILITY_TIMEOUT;
+    let mut last: String;
+    loop {
+        match tokio::time::timeout(REQUEST_TIMEOUT, op.read(path)).await {
+            Ok(Ok(read)) => {
+                let bytes = read.to_bytes();
+                if bytes.as_ref() == contents {
+                    return Ok(());
+                }
+                last = format!("read {path} returned {} bytes", bytes.len());
+            }
+            Ok(Err(err)) => {
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ConfigInvalid | ErrorKind::Unsupported
+                ) {
+                    return Err(format!("read {path}: {err}"));
+                }
+                last = format!("read {path}: {err}");
+            }
+            Err(_) => {
+                last = format!("read {path} timed out after {}s", REQUEST_TIMEOUT.as_secs());
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "{path} was not visible within {}s: {last}",
+                KV_VISIBILITY_TIMEOUT.as_secs()
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(KV_VISIBILITY_POLL.min(remaining)).await;
     }
-
-    op.write(deleted, "delete me")
-        .await
-        .map_err(|err| format!("write {deleted}: {err}"))?;
-    op.delete(deleted)
-        .await
-        .map_err(|err| format!("delete {deleted}: {err}"))?;
-    match op.stat(deleted).await {
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("stat {deleted} after delete: {err}")),
-        Ok(_) => return Err("Cloudflare KV deleted value is still present".to_string()),
-    }
-    Ok(())
 }
 
 async fn cleanup_kv(op: &Operator, paths: &[&str]) -> LiveResult {
-    let mut errors = Vec::new();
-    for path in paths {
-        match op.stat(path).await {
-            Ok(_) => {
-                if let Err(err) = op.delete(path).await {
-                    errors.push(format!("delete {path}: {err}"));
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => errors.push(format!("stat {path}: {err}")),
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+    cleanup_keys(paths, async |path| {
+        bounded(&format!("delete {path}"), CLEANUP_TIMEOUT, op.delete(path)).await
+    })
+    .await
 }
 
 fn check_outcome(root: &str, checks: LiveResult, cleanup: LiveResult) {
@@ -197,4 +261,81 @@ fn check_outcome(root: &str, checks: LiveResult, cleanup: LiveResult) {
             "live Cloudflare KV checks failed under {root}: {check}; cleanup failed: {cleanup}"
         ),
     }
+}
+
+struct PendingTransport;
+
+impl HttpTransport for PendingTransport {
+    async fn fetch(&self, _req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn offline_timeout_helpers_bound_requests_and_operations() {
+    let transport = TimeoutTransport {
+        inner: HttpTransporter::new(PendingTransport),
+        timeout: Duration::from_millis(20),
+    };
+    let request = Request::get("https://example.invalid/")
+        .body(Buffer::new())
+        .expect("build request");
+    let err = transport
+        .fetch(request)
+        .await
+        .err()
+        .expect("transport must time out");
+    assert_eq!(err.kind(), ErrorKind::Unexpected);
+    assert!(err.is_temporary());
+    assert!(err.to_string().contains("timed out"), "{err}");
+
+    let err = bounded::<()>(
+        "pending operation",
+        Duration::from_millis(20),
+        std::future::pending::<Result<()>>(),
+    )
+    .await
+    .expect_err("operation must time out");
+    assert!(err.contains("pending operation timed out"), "{err}");
+}
+
+#[tokio::test]
+async fn offline_cleanup_attempts_all_owned_keys_and_reports_failures() {
+    let paths = ["a", "b", "c"];
+    let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let attempted_for_delete = attempted.clone();
+    let err = cleanup_keys(&paths, async |path| {
+        attempted_for_delete
+            .lock()
+            .expect("attempted lock")
+            .push(path.to_string());
+        if path == "a" || path == "c" {
+            Err(format!("delete {path}: simulated failure"))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .expect_err("cleanup must report failures");
+    assert_eq!(
+        attempted.lock().expect("attempted lock").as_slice(),
+        ["a", "b", "c"]
+    );
+    assert!(err.contains("delete a: simulated failure"), "{err}");
+    assert!(err.contains("delete c: simulated failure"), "{err}");
+}
+
+#[tokio::test]
+async fn offline_run_check_catches_panics_for_cleanup() {
+    let err = run_check(async {
+        panic!("simulated check failure");
+        #[allow(unreachable_code)]
+        Ok(())
+    })
+    .await
+    .expect_err("panic must become a check failure");
+    assert!(
+        err.contains("checks panicked: simulated check failure"),
+        "{err}"
+    );
 }

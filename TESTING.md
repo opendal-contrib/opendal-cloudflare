@@ -46,8 +46,11 @@ Both live tests use the variables in [`.env.example`](./.env.example):
 | Cloudflare KV | `OPENDAL_CLOUDFLARE_KV_DEFAULT_TTL` (optional) | Default write TTL of at least 60 seconds |
 
 The tests read the process environment only and do not load `.env` files
-automatically. Copy `.env.example` to a local untracked `.env` if convenient,
-then export it for the command you want to run:
+automatically. The active `.env.example` assignments are empty so copying it
+does not create shell redirects; fill in only the service you plan to test and
+quote values containing shell metacharacters. Copy `.env.example` to a local
+untracked `.env` if convenient, then export it for the command you want to run
+in a POSIX shell:
 
 ```shell
 set -a
@@ -61,11 +64,20 @@ namespace IDs. The live tests are ignored by default and also require both
 never contacts Cloudflare.
 
 Each live test appends a unique `opendal-*-live-<timestamp>-<pid>/` prefix to
-the configured root. It reads, writes, and deletes only keys inside that
-prefix. D1 cleanup deletes the keys the test created; Cloudflare KV cleanup
-checks and deletes only the test's own keys. Neither test deletes a table,
-database, or namespace, so use dedicated disposable resources and remove them
-yourself when finished.
+the configured root and prints the owned prefix before writing. It reads,
+writes, and deletes only keys inside that prefix. Both tests bound each
+operation and each per-key cleanup separately with timeouts, print failures,
+and still attempt cleanup after a failed check, timeout, or panic. D1 cleanup
+deletes every owned key. Cloudflare KV cleanup deletes every owned key without
+gating on a single `stat` result. Neither test deletes a table, database, or
+namespace, so use dedicated disposable resources and remove them yourself when
+finished.
+
+The D1 live smoke test writes one probe key, reads it, and checks its stat
+metadata. The Cloudflare KV live smoke test writes one probe key once and
+retries reads until the value is visible within a 90-second bounded deadline; it
+does not overwrite the key. Overwrites, conditional reads, listings, and
+directory markers are covered by the offline tests.
 
 ## Cloudflare D1
 
@@ -115,6 +127,10 @@ export OPENDAL_TEST=cloudflare-kv
 cargo test --manifest-path cloudflare-kv/Cargo.toml --test live -- --ignored --nocapture
 ```
 
+Cloudflare KV is eventually consistent and limits writes to the same key to
+one per second; the live test avoids rapid overwrites and retries reads within
+the visibility deadline instead.
+
 If a live run is interrupted before cleanup finishes, remove the keys under
-the printed `opendal-d1-live-...` or `opendal-kv-live-...` prefix in your
-disposable resource. Do not delete resources outside that prefix.
+the printed owned prefix in your disposable resource. Do not delete resources
+outside that prefix.

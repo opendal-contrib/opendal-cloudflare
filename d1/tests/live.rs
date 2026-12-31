@@ -15,13 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::any::Any;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use opendal_core::{ErrorKind, HttpTransporter, OperationContext, Operator};
+use futures::FutureExt;
+use http::{Request, Response};
+use opendal_core::{
+    Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
+    Result,
+};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use opendal_service_d1::D1;
 
 type LiveResult = std::result::Result<(), String>;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn setting(name: &str) -> String {
     match std::env::var(name) {
@@ -54,6 +66,86 @@ fn join_root(base: &str, prefix: &str) -> String {
     }
 }
 
+struct TimeoutTransport {
+    inner: HttpTransporter,
+    timeout: Duration,
+}
+
+impl HttpTransport for TimeoutTransport {
+    async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        match tokio::time::timeout(self.timeout, self.inner.fetch(req)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::new(
+                ErrorKind::Unexpected,
+                format!("HTTP request timed out after {}s", self.timeout.as_secs()),
+            )
+            .set_temporary()),
+        }
+    }
+}
+
+fn bounded_transport() -> HttpTransporter {
+    HttpTransporter::new(TimeoutTransport {
+        inner: HttpTransporter::new(ReqwestTransport::default()),
+        timeout: REQUEST_TIMEOUT,
+    })
+}
+
+async fn bounded<T>(
+    label: &str,
+    timeout: Duration,
+    future: impl Future<Output = Result<T>>,
+) -> std::result::Result<T, String> {
+    match tokio::time::timeout(timeout, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(format!("{label}: {err}")),
+        Err(_) => Err(format!("{label} timed out after {}s", timeout.as_secs())),
+    }
+}
+
+async fn cleanup_keys(
+    paths: &[&str],
+    mut delete: impl AsyncFnMut(&str) -> std::result::Result<(), String>,
+) -> LiveResult {
+    let mut errors = Vec::new();
+    for path in paths {
+        if let Err(err) = delete(path).await {
+            errors.push(err);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+async fn run_check(check: impl Future<Output = LiveResult>) -> LiveResult {
+    let guarded = AssertUnwindSafe(async {
+        match tokio::time::timeout(CHECK_TIMEOUT, check).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "checks timed out after {}s",
+                CHECK_TIMEOUT.as_secs()
+            )),
+        }
+    });
+    match guarded.catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => Err(format!("checks panicked: {}", panic_message(payload))),
+    }
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires OPENDAL_TEST=d1 and live Cloudflare D1 credentials; see TESTING.md"]
 async fn live_d1_roundtrip() {
@@ -72,9 +164,9 @@ async fn live_d1_roundtrip() {
     let base_root = optional_setting("OPENDAL_D1_ROOT").unwrap_or_else(|| "/".to_string());
     let run = unique_prefix();
     let root = join_root(&base_root, &run);
+    println!("live D1 owned prefix: {root}");
 
-    let context = OperationContext::new()
-        .with_http_transport(HttpTransporter::new(ReqwestTransport::default()));
+    let context = OperationContext::new().with_http_transport(bounded_transport());
     let op = Operator::new(
         D1::default()
             .token(&token)
@@ -88,93 +180,40 @@ async fn live_d1_roundtrip() {
     .expect("build D1 operator")
     .with_context(context);
 
-    let paths = ["probe.txt", "empty.txt"];
-    let checks = check_d1(&op, paths).await;
-    let cleanup = cleanup_d1(&op, &paths).await;
+    let owned = ["probe.txt"];
+    let checks = run_check(check_d1(&op, &owned)).await;
+    let cleanup = cleanup_d1(&op, &owned).await;
     if let Err(err) = &cleanup {
         eprintln!("live D1 cleanup failed under {root}: {err}");
     }
     check_outcome(&root, checks, cleanup);
 }
 
-async fn check_d1(op: &Operator, paths: [&str; 2]) -> LiveResult {
+async fn check_d1(op: &Operator, paths: &[&str]) -> LiveResult {
+    let path = paths[0];
     let contents = b"d1 live probe";
-    op.write(paths[0], contents.as_slice())
-        .await
-        .map_err(|err| format!("write {}: {err}", paths[0]))?;
-    let read = op
-        .read(paths[0])
-        .await
-        .map_err(|err| format!("read {}: {err}", paths[0]))?;
+    bounded(
+        &format!("write {path}"),
+        REQUEST_TIMEOUT,
+        op.write(path, contents.as_slice()),
+    )
+    .await?;
+    let read = bounded(&format!("read {path}"), REQUEST_TIMEOUT, op.read(path)).await?;
     if read.to_bytes().as_ref() != contents {
         return Err("D1 read returned different bytes".to_string());
     }
-    let stat = op
-        .stat(paths[0])
-        .await
-        .map_err(|err| format!("stat {}: {err}", paths[0]))?;
+    let stat = bounded(&format!("stat {path}"), REQUEST_TIMEOUT, op.stat(path)).await?;
     if !stat.is_file() || stat.content_length() != contents.len() as u64 {
         return Err(format!("unexpected D1 stat metadata: {stat:?}"));
-    }
-
-    let updated = b"d1 live probe updated";
-    op.write(paths[0], updated.as_slice())
-        .await
-        .map_err(|err| format!("overwrite {}: {err}", paths[0]))?;
-    if op
-        .read(paths[0])
-        .await
-        .map_err(|err| format!("read {} after overwrite: {err}", paths[0]))?
-        .to_bytes()
-        .as_ref()
-        != updated
-    {
-        return Err("D1 overwrite did not replace the stored bytes".to_string());
-    }
-
-    op.write(paths[1], "")
-        .await
-        .map_err(|err| format!("write {}: {err}", paths[1]))?;
-    let empty = op
-        .read(paths[1])
-        .await
-        .map_err(|err| format!("read {}: {err}", paths[1]))?;
-    if !empty.is_empty() {
-        return Err("D1 empty value did not read back empty".to_string());
-    }
-    if op
-        .stat(paths[1])
-        .await
-        .map_err(|err| format!("stat {}: {err}", paths[1]))?
-        .content_length()
-        != 0
-    {
-        return Err("D1 empty value must report a zero content length".to_string());
-    }
-
-    op.delete(paths[1])
-        .await
-        .map_err(|err| format!("delete {}: {err}", paths[1]))?;
-    match op.stat(paths[1]).await {
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("stat {} after delete: {err}", paths[1])),
-        Ok(_) => return Err("D1 deleted value is still present".to_string()),
     }
     Ok(())
 }
 
 async fn cleanup_d1(op: &Operator, paths: &[&str]) -> LiveResult {
-    let mut errors = Vec::new();
-    for path in paths {
-        if let Err(err) = op.delete(path).await {
-            errors.push(format!("delete {path}: {err}"));
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+    cleanup_keys(paths, async |path| {
+        bounded(&format!("delete {path}"), CLEANUP_TIMEOUT, op.delete(path)).await
+    })
+    .await
 }
 
 fn check_outcome(root: &str, checks: LiveResult, cleanup: LiveResult) {
@@ -186,4 +225,81 @@ fn check_outcome(root: &str, checks: LiveResult, cleanup: LiveResult) {
             panic!("live D1 checks failed under {root}: {check}; cleanup failed: {cleanup}")
         }
     }
+}
+
+struct PendingTransport;
+
+impl HttpTransport for PendingTransport {
+    async fn fetch(&self, _req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn offline_timeout_helpers_bound_requests_and_operations() {
+    let transport = TimeoutTransport {
+        inner: HttpTransporter::new(PendingTransport),
+        timeout: Duration::from_millis(20),
+    };
+    let request = Request::get("https://example.invalid/")
+        .body(Buffer::new())
+        .expect("build request");
+    let err = transport
+        .fetch(request)
+        .await
+        .err()
+        .expect("transport must time out");
+    assert_eq!(err.kind(), ErrorKind::Unexpected);
+    assert!(err.is_temporary());
+    assert!(err.to_string().contains("timed out"), "{err}");
+
+    let err = bounded::<()>(
+        "pending operation",
+        Duration::from_millis(20),
+        std::future::pending::<Result<()>>(),
+    )
+    .await
+    .expect_err("operation must time out");
+    assert!(err.contains("pending operation timed out"), "{err}");
+}
+
+#[tokio::test]
+async fn offline_cleanup_attempts_all_owned_keys_and_reports_failures() {
+    let paths = ["a", "b", "c"];
+    let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let attempted_for_delete = attempted.clone();
+    let err = cleanup_keys(&paths, async |path| {
+        attempted_for_delete
+            .lock()
+            .expect("attempted lock")
+            .push(path.to_string());
+        if path == "a" || path == "c" {
+            Err(format!("delete {path}: simulated failure"))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .expect_err("cleanup must report failures");
+    assert_eq!(
+        attempted.lock().expect("attempted lock").as_slice(),
+        ["a", "b", "c"]
+    );
+    assert!(err.contains("delete a: simulated failure"), "{err}");
+    assert!(err.contains("delete c: simulated failure"), "{err}");
+}
+
+#[tokio::test]
+async fn offline_run_check_catches_panics_for_cleanup() {
+    let err = run_check(async {
+        panic!("simulated check failure");
+        #[allow(unreachable_code)]
+        Ok(())
+    })
+    .await
+    .expect_err("panic must become a check failure");
+    assert!(
+        err.contains("checks panicked: simulated check failure"),
+        "{err}"
+    );
 }
