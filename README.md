@@ -16,12 +16,19 @@ Cloudflare KV and D1 services for Apache OpenDAL™ (community-supported).
 
 ## Development
 
+The default test suite runs offline with an in-process HTTP transport and needs
+no Cloudflare credentials:
+
 ```shell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
+
+See [TESTING.md](./TESTING.md) for the `.env.example` settings, the D1 schema
+in [`fixtures/d1/schema.sql`](./fixtures/d1/schema.sql), Cloudflare KV
+setup, and the opt-in live test commands for disposable resources.
 
 ## License
 

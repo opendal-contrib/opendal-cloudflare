@@ -39,6 +39,15 @@ Services that send HTTP requests also require an HTTP transport in
 `OperationContext`. See the
 [`opendal-core` composition example](https://crates.io/crates/opendal-core).
 
+## Testing
+
+Run the offline tests from this directory with `cargo test`. They use an
+in-process HTTP transport and need no Cloudflare credentials. The ignored live
+test requires `OPENDAL_TEST=d1` and the `OPENDAL_D1_*` settings for a
+disposable D1 database and table. See
+[TESTING.md](https://github.com/opendal-contrib/opendal-cloudflare/blob/main/TESTING.md)
+for the schema, setup, cleanup, and commands.
+
 ## Documentation
 
 - [Service configuration and examples](https://opendal.apache.org/services/d1)
