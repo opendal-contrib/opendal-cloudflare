@@ -1,1 +1,15 @@
-../../../NOTICE
+Apache OpenDAL
+Copyright 2023-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+This repository is an independent, community-maintained derivative of the
+Cloudflare Workers KV and D1 service implementations originally developed
+in Apache OpenDAL. It is independently developed and released by the
+opendal-contrib community outside the Apache Software Foundation (ASF),
+and it is not an ASF release.
+
+The Apache OpenDAL PMC does not maintain, audit, endorse, provide user support, or handle security/CVE reports for this project.
+
+Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache Software Foundation.

@@ -14,6 +14,9 @@
 
 [package]
 description = "Community-supported D1 service implementation for Apache OpenDAL"
+documentation = "https://docs.rs/opendal-service-d1"
+keywords = ["cloudflare", "d1", "opendal", "sql", "storage"]
+categories = ["asynchronous", "database"]
 name = "opendal-service-d1"
 readme = "README.md"
 

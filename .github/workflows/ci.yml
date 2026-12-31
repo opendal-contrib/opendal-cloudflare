@@ -64,3 +64,32 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps
+
+      - name: Verify package archives
+        if: matrix.toolchain == 'stable'
+        run: |
+          set -euo pipefail
+          links="$(find . \( -path ./.git -o -path ./target \) -prune -o -xtype l -print)"
+          if [ -n "$links" ]; then
+            echo "Dangling symlinks found:" >&2
+            echo "$links" >&2
+            exit 1
+          fi
+          for crate in opendal-service-cloudflare-kv opendal-service-d1; do
+            cargo package --locked -p "$crate"
+          done
+          for archive in target/package/*.crate; do
+            root="$(basename "$archive" .crate)"
+            python3 - "$archive" "$root" <<'PY'
+          import sys
+          import tarfile
+
+          archive, root = sys.argv[1], sys.argv[2]
+          with tarfile.open(archive, "r:gz") as tar:
+              members = {member.name: member for member in tar.getmembers()}
+          for name in ("LICENSE", "NOTICE"):
+              member = members.get(f"{root}/{name}")
+              if member is None or not member.isfile() or member.size == 0:
+                  raise SystemExit(f"{archive}: missing regular non-empty {name}")
+          PY
+          done
