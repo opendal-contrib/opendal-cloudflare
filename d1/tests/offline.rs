@@ -355,3 +355,35 @@ async fn from_iter_accepts_all_sample_settings() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn stored_key_uses_absolute_path_for_normalized_and_non_normalized_roots() -> Result<()> {
+    let token = "d1-root-token";
+    for (configured, expected_root) in [
+        ("/opendal-tests/", "/opendal-tests/"),
+        ("/opendal-tests", "/opendal-tests/"),
+        ("opendal-tests", "/opendal-tests/"),
+    ] {
+        let (mock, state) = D1Mock::new("acc-root", "db-root", token, "value");
+        let op = Operator::new(
+            D1::default()
+                .token(token)
+                .account_id("acc-root")
+                .database_id("db-root")
+                .table("kv")
+                .key_field("key")
+                .value_field("value")
+                .root(configured),
+        )?
+        .with_context(local_context(mock));
+
+        assert_eq!(op.info().root(), expected_root, "configured {configured}");
+        let stored_key = opendal_core::raw::build_absolute_path(&op.info().root(), "probe.txt");
+        assert_eq!(stored_key, "opendal-tests/probe.txt");
+        op.write("probe.txt", "value").await?;
+
+        let state = state.lock().expect("D1 mock state lock");
+        assert_eq!(state.requests[0].params[0], json!(stored_key));
+    }
+    Ok(())
+}

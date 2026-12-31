@@ -465,3 +465,36 @@ async fn from_iter_accepts_all_sample_settings() -> Result<()> {
     assert!(state.entries.contains_key("tests/path/to/value"));
     Ok(())
 }
+
+#[tokio::test]
+async fn stored_key_uses_absolute_path_for_normalized_and_non_normalized_roots() -> Result<()> {
+    let token = "cf-kv-root-token";
+    for (configured, expected_root) in [
+        ("/opendal-tests/", "/opendal-tests/"),
+        ("/opendal-tests", "/opendal-tests/"),
+        ("opendal-tests", "/opendal-tests/"),
+    ] {
+        let (mock, state) = KvMock::new("acc-root", "ns-root", token);
+        let op = Operator::new(
+            CloudflareKv::default()
+                .api_token(token)
+                .account_id("acc-root")
+                .namespace_id("ns-root")
+                .root(configured),
+        )?
+        .with_context(local_context(mock));
+
+        assert_eq!(op.info().root(), expected_root, "configured {configured}");
+        let stored_key = opendal_core::raw::build_absolute_path(&op.info().root(), "probe.txt");
+        assert_eq!(stored_key, "opendal-tests/probe.txt");
+        op.write("probe.txt", "value").await?;
+
+        let state = state.lock().expect("KV mock state lock");
+        assert!(state.entries.contains_key(&stored_key));
+        assert!(state.requests.iter().any(|request| {
+            request.method == Method::PUT
+                && request.uri.ends_with("/values/opendal-tests/probe.txt")
+        }));
+    }
+    Ok(())
+}

@@ -64,14 +64,15 @@ namespace IDs. The live tests are ignored by default and also require both
 never contacts Cloudflare.
 
 Each live test appends a unique `opendal-*-live-<timestamp>-<pid>/` prefix to
-the configured root and prints the owned prefix before writing. It reads,
-writes, and deletes only keys inside that prefix. Both tests bound each
-operation and each per-key cleanup separately with timeouts, print failures,
-and still attempt cleanup after a failed check, timeout, or panic. D1 cleanup
-deletes every owned key. Cloudflare KV cleanup deletes every owned key without
-gating on a single `stat` result. Neither test deletes a table, database, or
-namespace, so use dedicated disposable resources and remove them yourself when
-finished.
+the configured root and writes one `probe.txt` path. Operator roots have a
+leading slash, while D1 and Cloudflare KV store keys without it. Before
+writing, the test prints the exact stored key from
+`raw::build_absolute_path(op.info().root(), "probe.txt")`; cleanup failures
+include the same key. Each test bounds the whole check and the independent
+cleanup delete with timeouts, protects cleanup when the check fails, times out,
+or panics, and reports both failures. Only that single probe key is deleted,
+and no table, database, or namespace is deleted, so use dedicated disposable
+resources and remove them yourself when finished.
 
 The D1 live smoke test writes one probe key, reads it, and checks its stat
 metadata. The Cloudflare KV live smoke test writes one probe key once and
@@ -131,6 +132,6 @@ Cloudflare KV is eventually consistent and limits writes to the same key to
 one per second; the live test avoids rapid overwrites and retries reads within
 the visibility deadline instead.
 
-If a live run is interrupted before cleanup finishes, remove the keys under
-the printed owned prefix in your disposable resource. Do not delete resources
-outside that prefix.
+If a live run is interrupted before cleanup finishes, remove only the printed
+stored key from your disposable resource. Do not delete other keys or resources
+outside that key.
