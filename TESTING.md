@@ -121,6 +121,12 @@ cargo test --manifest-path d1/Cargo.toml --test live -- --ignored --nocapture
    below this root. Optionally set `OPENDAL_CLOUDFLARE_KV_DEFAULT_TTL` to a
    duration of at least 60 seconds.
 
+   Test-only guard: the live test rejects `OPENDAL_CLOUDFLARE_KV_ROOT` values
+   containing a standalone `..` path component before requiring credentials or
+   making requests, because 0.60 root normalization preserves `..` while the
+   HTTP client URL parser folds it. Dotted names, repeated slashes, and `.`
+   components remain valid.
+
 Run the live Cloudflare KV test:
 
 ```shell

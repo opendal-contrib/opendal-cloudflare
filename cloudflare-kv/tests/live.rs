@@ -74,20 +74,19 @@ async fn live_cloudflare_kv_roundtrip() {
 
     let base_root =
         optional_setting("OPENDAL_CLOUDFLARE_KV_ROOT").unwrap_or_else(|| "/".to_string());
+    if base_root.split('/').any(|component| component == "..") {
+        panic!(
+            "OPENDAL_CLOUDFLARE_KV_ROOT must not contain a standalone '..' component: {base_root}"
+        );
+    }
     let root = join_root(&base_root, &unique_prefix());
+    let api_token = setting("OPENDAL_CLOUDFLARE_KV_API_TOKEN");
+    let account_id = setting("OPENDAL_CLOUDFLARE_KV_ACCOUNT_ID");
+    let namespace_id = setting("OPENDAL_CLOUDFLARE_KV_NAMESPACE_ID");
     let mut config = vec![
-        (
-            "api_token".to_string(),
-            setting("OPENDAL_CLOUDFLARE_KV_API_TOKEN"),
-        ),
-        (
-            "account_id".to_string(),
-            setting("OPENDAL_CLOUDFLARE_KV_ACCOUNT_ID"),
-        ),
-        (
-            "namespace_id".to_string(),
-            setting("OPENDAL_CLOUDFLARE_KV_NAMESPACE_ID"),
-        ),
+        ("api_token".to_string(), api_token),
+        ("account_id".to_string(), account_id),
+        ("namespace_id".to_string(), namespace_id),
         ("root".to_string(), root),
     ];
     if let Some(ttl) = optional_setting("OPENDAL_CLOUDFLARE_KV_DEFAULT_TTL") {
