@@ -43,20 +43,50 @@ uses the process-wide registry. Register this service's scheme with the
 released `OperatorRegistry` API:
 
 ```rust
-use opendal_core::OperatorRegistry;
+use opendal_core::{Operator, OperatorRegistry, Result};
 use opendal_service_cloudflare_kv::register_cloudflare_kv_service;
 
 fn register_for_uri() {
     register_cloudflare_kv_service(OperatorRegistry::get());
 }
+
+fn operator_from_uri() -> Result<Operator> {
+    register_for_uri();
+    Operator::from_uri((
+        "cloudflare-kv://<account_id>/<namespace_id>",
+        [("api_token", "<api_token>")],
+    ))
+}
+
+fn operator_via_iter() -> Result<Operator> {
+    register_for_uri();
+    Operator::via_iter(
+        "cloudflare-kv://<account_id>/<namespace_id>",
+        [("api_token".to_string(), "<api_token>".to_string())],
+    )
+}
 ```
 
-The `cloudflare-kv` scheme accepts `cloudflare-kv://<account_id>/<namespace_id>/<root>`;
-the root path is optional. Register a process-wide HTTP transport with
-`HttpTransporter::install_default` or register the reqwest HTTP context factory
-with `register_http_context(OperatorRegistry::get())` before loading operators
-that send HTTP requests. Direct construction through `Operator::new` or
-`Operator::from_iter` does not require service registration.
+Both `Operator::from_uri` and `Operator::via_iter` require a full URI with a
+host and path: `cloudflare-kv://<account_id>/<namespace_id>/<root>` (the root
+path is optional). A bare `cloudflare-kv` scheme cannot supply the account and
+namespace identifiers. The `api_token` option is required; `default_ttl` is
+optional and must be at least 60 seconds when set.
+
+URI-based operators use the default HTTP transport handle. Install a
+process-wide transport once before making requests:
+
+```rust
+use opendal_core::HttpTransporter;
+use opendal_http_transport_reqwest::ReqwestTransport;
+
+fn install_http_transport() {
+    HttpTransporter::install_default(ReqwestTransport::default());
+}
+```
+
+Direct construction through `Operator::new` or `Operator::from_iter` does not
+require service registration.
 
 ## Testing
 
