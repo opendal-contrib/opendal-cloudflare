@@ -147,6 +147,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use futures::stream;
     use http::Response;
     use opendal_core::raw::oio::BatchDelete;
 
@@ -165,9 +166,10 @@ mod tests {
             self.sent_bodies.lock().unwrap().push(sent);
 
             let body = Buffer::from(self.response_body.clone());
+            let len = body.len() as u64;
             Response::builder()
                 .status(StatusCode::OK)
-                .body(HttpBody::from_buffer(body))
+                .body(HttpBody::new(stream::iter([Ok(body)]), Some(len)))
                 .map_err(new_request_build_error)
         }
     }

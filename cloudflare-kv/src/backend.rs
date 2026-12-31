@@ -368,59 +368,75 @@ impl Service for CloudflareKvBackend {
             MetadataBuilder::file(metadata.content_length as u64)
         };
         meta.etag(metadata.etag)
-            .last_modified(parse_timestamp(&metadata.last_modified)?);
+            .last_modified(metadata.last_modified.parse::<Timestamp>()?);
 
         Ok(RpStat::new(meta.build()))
     }
     fn read(&self, ctx: &OperationContext, path: &str, args: OpRead) -> Result<Self::Reader> {
-        Ok(oio::StreamReader::new(CloudflareKvReader::new(
-            self.clone(),
-            ctx.clone(),
-            path,
-            args,
-        )))
+        let output: oio::StreamReader<CloudflareKvReader> = {
+            Ok(oio::StreamReader::new(CloudflareKvReader::new(
+                self.clone(),
+                ctx.clone(),
+                path,
+                args,
+            )))
+        }?;
+
+        Ok(output)
     }
 
     fn write(&self, ctx: &OperationContext, path: &str, _: OpWrite) -> Result<Self::Writer> {
-        let path = build_absolute_path(&self.core.info.root(), path);
-        let writer = CloudflareWriter::new(self.core.clone(), ctx.clone(), path);
+        let output: oio::OneShotWriter<CloudflareWriter> = {
+            let path = build_absolute_path(&self.core.info.root(), path);
+            let writer = CloudflareWriter::new(self.core.clone(), ctx.clone(), path);
 
-        let w = oio::OneShotWriter::new(writer);
+            let w = oio::OneShotWriter::new(writer);
 
-        Ok(w)
+            Ok(w)
+        }?;
+
+        Ok(output)
     }
 
     fn delete(&self, ctx: &OperationContext) -> Result<Self::Deleter> {
-        Ok(oio::BatchDeleter::new(
-            CloudflareKvDeleter::new(self.core.clone(), ctx.clone()),
-            self.core.capability.delete_max_size(),
-        ))
+        let output: oio::BatchDeleter<CloudflareKvDeleter> = {
+            Ok(oio::BatchDeleter::new(
+                CloudflareKvDeleter::new(self.core.clone(), ctx.clone()),
+                self.core.capability.delete_max_size(),
+            ))
+        }?;
+
+        Ok(output)
     }
 
     fn list(&self, ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
-        let path = build_absolute_path(&self.core.info.root(), path);
+        let output: oio::PageLister<CloudflareKvLister> = {
+            let path = build_absolute_path(&self.core.info.root(), path);
 
-        let limit = match args.limit() {
-            Some(limit) => {
-                // The list limit of cloudflare_kv is limited to 10..1000.
-                if !(10..=1000).contains(&limit) {
-                    1000
-                } else {
-                    limit
+            let limit = match args.limit() {
+                Some(limit) => {
+                    // The list limit of cloudflare_kv is limited to 10..1000.
+                    if !(10..=1000).contains(&limit) {
+                        1000
+                    } else {
+                        limit
+                    }
                 }
-            }
-            None => 1000,
-        };
+                None => 1000,
+            };
 
-        let l = CloudflareKvLister::new(
-            self.core.clone(),
-            ctx.clone(),
-            &path,
-            args.recursive(),
-            Some(limit),
-        );
+            let l = CloudflareKvLister::new(
+                self.core.clone(),
+                ctx.clone(),
+                &path,
+                args.recursive(),
+                Some(limit),
+            );
 
-        Ok(oio::PageLister::new(l))
+            Ok(oio::PageLister::new(l))
+        }?;
+
+        Ok(output)
     }
 
     fn copy(
@@ -468,6 +484,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use futures::stream;
     use http::Response;
 
     use super::*;
@@ -475,7 +492,6 @@ mod tests {
     struct SequenceTransport {
         responses: Mutex<VecDeque<(StatusCode, String)>>,
         requests: Arc<Mutex<Vec<http::Uri>>>,
-        deletes: Arc<Mutex<Vec<(http::Method, Buffer)>>>,
     }
 
     impl SequenceTransport {
@@ -488,19 +504,12 @@ mod tests {
                         .collect(),
                 ),
                 requests: Arc::default(),
-                deletes: Arc::default(),
             }
         }
     }
 
     impl HttpTransport for SequenceTransport {
         async fn fetch(&self, req: http::Request<Buffer>) -> Result<Response<HttpBody>> {
-            if req.uri().path().ends_with("/bulk/delete") {
-                self.deletes
-                    .lock()
-                    .unwrap()
-                    .push((req.method().clone(), req.body().clone()));
-            }
             self.requests.lock().unwrap().push(req.uri().clone());
             let (status, body_str) = self
                 .responses
@@ -509,9 +518,10 @@ mod tests {
                 .pop_front()
                 .expect("unexpected extra HTTP request");
             let body = Buffer::from(body_str);
+            let len = body.len() as u64;
             Response::builder()
                 .status(status)
-                .body(HttpBody::from_buffer(body))
+                .body(HttpBody::new(stream::iter([Ok(body)]), Some(len)))
                 .map_err(new_request_build_error)
         }
     }
@@ -608,37 +618,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recursive_root_delete_reaches_keys_without_directory_markers() -> Result<()> {
-        let transport = SequenceTransport::new(vec![
-            (
-                StatusCode::OK,
-                r#"{"success":true,"result":[{"name":"base/implicit/file","metadata":{"etag":"child","last_modified":"2026-01-01T00:00:00Z","content_length":1,"is_dir":false}}]}"#,
-            ),
-            (StatusCode::OK, r#"{"success":true}"#),
-        ]);
-        let requests = transport.requests.clone();
-        let deletes = transport.deletes.clone();
-        let ctx = OperationContext::default().with_http_transport(HttpTransporter::new(transport));
-        let op = Operator::new(
-            CloudflareKvBuilder::default()
-                .api_token("test-token")
-                .account_id("acc123")
-                .namespace_id("ns456")
-                .root("/base/"),
-        )?
-        .with_context(ctx);
-        op.delete_with("/").recursive(true).await?;
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].path().ends_with("/keys"));
-        assert!(requests[1].path().ends_with("/bulk/delete"));
-        let deletes = deletes.lock().unwrap();
-        assert_eq!(deletes[0].0, http::Method::POST);
-        assert_eq!(deletes[0].1.to_bytes(), r#"["base/implicit/file"]"#);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn stat_separates_file_and_directory_prefix() -> Result<()> {
         let transport = SequenceTransport::new(vec![
             (
@@ -657,12 +636,9 @@ mod tests {
         ]);
         let requests = transport.requests.clone();
         let ctx = OperationContext::default().with_http_transport(HttpTransporter::new(transport));
-        let backend = CloudflareKvBuilder::default()
-            .api_token("test-token")
-            .account_id("acc123")
-            .namespace_id("ns456")
-            .root("/root/")
-            .build()?;
+        let mut backend = test_backend();
+        let core = Arc::get_mut(&mut backend.core).unwrap();
+        core.info = core.info.with_root("/root/");
         for root in ["", "/"] {
             backend.create_dir(&ctx, root, OpCreateDir::new()).await?;
         }

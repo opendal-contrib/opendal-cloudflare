@@ -268,25 +268,37 @@ impl Service for D1Backend {
         }
     }
     fn read(&self, ctx: &OperationContext, path: &str, args: OpRead) -> Result<Self::Reader> {
-        Ok(oio::StreamReader::new(D1Reader::new(
-            self.clone(),
-            ctx.clone(),
-            path,
-            args,
-        )))
+        let output: oio::StreamReader<D1Reader> = {
+            Ok(oio::StreamReader::new(D1Reader::new(
+                self.clone(),
+                ctx.clone(),
+                path,
+                args,
+            )))
+        }?;
+
+        Ok(output)
     }
 
     fn write(&self, ctx: &OperationContext, path: &str, _: OpWrite) -> Result<Self::Writer> {
-        let p = build_absolute_path(&self.root, path);
-        Ok(D1Writer::new(self.core.clone(), ctx.clone(), p))
+        let output: D1Writer = {
+            let p = build_absolute_path(&self.root, path);
+            Ok(D1Writer::new(self.core.clone(), ctx.clone(), p))
+        }?;
+
+        Ok(output)
     }
 
     fn delete(&self, ctx: &OperationContext) -> Result<Self::Deleter> {
-        Ok(oio::OneShotDeleter::new(D1Deleter::new(
-            self.core.clone(),
-            ctx.clone(),
-            self.root.clone(),
-        )))
+        let output: oio::OneShotDeleter<D1Deleter> = {
+            Ok(oio::OneShotDeleter::new(D1Deleter::new(
+                self.core.clone(),
+                ctx.clone(),
+                self.root.clone(),
+            )))
+        }?;
+
+        Ok(output)
     }
 
     fn list(&self, _ctx: &OperationContext, _path: &str, _args: OpList) -> Result<Self::Lister> {

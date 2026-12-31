@@ -283,6 +283,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use futures::stream;
+
     use super::*;
 
     struct D1MockTransport {
@@ -323,9 +325,10 @@ mod tests {
                 .pop_front()
                 .expect("unexpected extra D1 HTTP request");
             let body = Buffer::from(body_str);
+            let len = body.len() as u64;
             Response::builder()
                 .status(status)
-                .body(HttpBody::from_buffer(body))
+                .body(HttpBody::new(stream::iter([Ok(body)]), Some(len)))
                 .map_err(new_request_build_error)
         }
     }

@@ -91,7 +91,7 @@ impl CloudflareKvLister {
             let mut result = MetadataBuilder::file(metadata.content_length as u64);
             result
                 .etag(&metadata.etag)
-                .last_modified(parse_timestamp(&metadata.last_modified)?);
+                .last_modified(metadata.last_modified.parse::<Timestamp>()?);
             result.build()
         };
 
@@ -214,6 +214,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use futures::stream;
     use http::{Response, StatusCode};
     use opendal_core::raw::oio::{List, PageLister};
 
@@ -248,9 +249,10 @@ mod tests {
                 .pop_front()
                 .expect("unexpected extra list request");
             let body = Buffer::from(body_str);
+            let len = body.len() as u64;
             Response::builder()
                 .status(StatusCode::OK)
-                .body(HttpBody::from_buffer(body))
+                .body(HttpBody::new(stream::iter([Ok(body)]), Some(len)))
                 .map_err(new_request_build_error)
         }
     }

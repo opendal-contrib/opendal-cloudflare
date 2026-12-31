@@ -23,7 +23,6 @@ use http::header;
 use opendal_core::raw::*;
 use opendal_core::*;
 use opendal_core::{Buffer, Result};
-use opendal_reqsign::new_request_sign_error;
 use reqsign_cloudflare::{Credential, RequestSigner, StaticCredentialProvider};
 use reqsign_core::{Context, Signer};
 use serde_json::json;
@@ -216,7 +215,9 @@ pub(crate) fn parse_error(ctx: ErrorContext, resp: Response<Buffer>) -> Error {
 
     let (mut kind, mut retryable) = match parts.status {
         StatusCode::NOT_FOUND => (ErrorKind::NotFound, false),
+        // Some services (like owncloud) return 403 while file locked.
         StatusCode::FORBIDDEN => (ErrorKind::PermissionDenied, true),
+        // Allowing retry for resource locked.
         StatusCode::LOCKED => (ErrorKind::Unexpected, true),
         StatusCode::INTERNAL_SERVER_ERROR
         | StatusCode::BAD_GATEWAY
@@ -266,6 +267,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use futures::stream;
+
     use super::*;
 
     struct CaptureTransport {
@@ -276,9 +279,10 @@ mod tests {
         async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
             *self.uri.lock().unwrap() = Some(req.uri().to_string());
             let body = Buffer::from(r#"{"success":true,"result":[],"result_info":{"cursor":""}}"#);
+            let len = body.len() as u64;
             Response::builder()
                 .status(StatusCode::OK)
-                .body(HttpBody::from_buffer(body))
+                .body(HttpBody::new(stream::iter([Ok(body)]), Some(len)))
                 .map_err(new_request_build_error)
         }
     }
